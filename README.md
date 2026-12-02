@@ -49,6 +49,7 @@ control conversations, or add host routes.
 | Need | Documentation |
 | --- | --- |
 | Inspect the local runtime | [First local read](docs/getting-started.md) |
+| Check Codex quota and token activity | [Usage and private quota cache](docs/guides/usage.md) |
 | Share one collector's cached state | [Local Service 4](docs/guides/local-service.md) |
 | Host the first working-set source | [Source setup](docs/guides/source-setup.md) |
 | Read active sessions and recent context across configured hosts | [Working-set](docs/guides/working-set.md) |

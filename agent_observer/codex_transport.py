@@ -53,6 +53,7 @@ class PassiveClient:
         self.next_id = 1
         self.initialized = False
         self.ignored_messages = 0
+        self.overall_deadline = None
 
     @classmethod
     def connect(
@@ -62,6 +63,7 @@ class PassiveClient:
         expected_uid: int,
         expected_pid: int,
         timeout: float = 5.0,
+        overall_deadline: float | None = None,
     ):
         """Connect to an existing endpoint; no CLI, daemon startup or repair."""
         if (
@@ -81,7 +83,11 @@ class PassiveClient:
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             client = cls(connection, timeout=timeout)
-            connection.settimeout(timeout)
+            if overall_deadline is not None:
+                if type(overall_deadline) not in (int, float) or overall_deadline <= time.monotonic():
+                    raise TransportError("timeout")
+                client.overall_deadline = overall_deadline
+            connection.settimeout(client._io_timeout())
             connection.connect(endpoint)
             peer_pid, peer_uid, _gid = struct.unpack(
                 "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
@@ -93,6 +99,11 @@ class PassiveClient:
         except TransportError:
             connection.close()
             raise
+        except TimeoutError:
+            connection.close()
+            if overall_deadline is not None:
+                raise TransportError("timeout") from None
+            raise TransportError("endpoint_unavailable") from None
         except OSError:
             connection.close()
             raise TransportError("endpoint_unavailable") from None
@@ -126,6 +137,11 @@ class PassiveClient:
         return result
 
     def upgrade(self):
+        deadline = (
+            self._operation_deadline()
+            if self.overall_deadline is not None
+            else None
+        )
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         request = (
             "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
@@ -133,8 +149,9 @@ class PassiveClient:
             + key
             + "\r\nSec-WebSocket-Version: 13\r\nOrigin: http://localhost\r\n\r\n"
         )
-        self._send(request.encode("ascii"))
-        deadline = time.monotonic() + self.timeout
+        self._send(request.encode("ascii"), deadline=deadline)
+        if deadline is None:
+            deadline = time.monotonic() + self.timeout
         head = bytearray()
         while not head.endswith(b"\r\n\r\n"):
             if len(head) >= 16384:
@@ -161,16 +178,31 @@ class PassiveClient:
         except (UnicodeError, ValueError):
             raise TransportError("invalid_handshake") from None
 
-    def _send(self, data):
+    def _io_timeout(self, deadline=None):
+        value = self.timeout
+        for bound in (deadline, self.overall_deadline):
+            if bound is not None:
+                value = min(value, bound - time.monotonic())
+        if value <= 0:
+            raise TransportError("timeout")
+        return value
+
+    def _operation_deadline(self):
+        deadline = time.monotonic() + self.timeout
+        if self.overall_deadline is not None:
+            deadline = min(deadline, self.overall_deadline)
+        return deadline
+
+    def _send(self, data, *, deadline=None):
         try:
-            self.connection.settimeout(self.timeout)
+            self.connection.settimeout(self._io_timeout(deadline))
             self.connection.sendall(data)
         except TimeoutError:
             raise TransportError("timeout") from None
         except OSError:
             raise TransportError("connection_failed") from None
 
-    def _send_frame(self, payload: bytes, opcode: int = 1):
+    def _send_frame(self, payload: bytes, opcode: int = 1, *, deadline=None):
         if len(payload) > self.max_message_bytes:
             raise TransportError("message_limit")
         mask = os.urandom(4)
@@ -185,7 +217,7 @@ class PassiveClient:
             )
         )
         encoded = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-        self._send(header + mask + encoded)
+        self._send(header + mask + encoded, deadline=deadline)
 
     def _message(self, deadline):
         fragments = bytearray()
@@ -208,7 +240,11 @@ class PassiveClient:
             if opcode == 8:
                 raise TransportError("peer_closed")
             if opcode == 9:
-                self._send_frame(body, 10)
+                self._send_frame(
+                    body,
+                    10,
+                    deadline=deadline if self.overall_deadline is not None else None,
+                )
                 continue
             if opcode == 10:
                 continue
@@ -243,26 +279,41 @@ class PassiveClient:
             or params.get("sortDirection") != "desc"
         ):
             raise TransportError("content_read_rejected")
+        return self._exchange(method, params)
+
+    def _observe_unsolicited(self, value):
+        """Hook for narrowly scoped clients; the default ignores messages."""
+
+    def _raise_native_error(self, value):
+        raise TransportError("native_read_failed")
+
+    def _exchange(self, method, params):
         identifier = self.next_id
         self.next_id += 1
-        self._send_frame(
-            json.dumps(
+        deadline = self._operation_deadline()
+        payload = json.dumps(
                 {"id": identifier, "method": method, "params": params},
                 separators=(",", ":"),
             ).encode()
+        self._send_frame(
+            payload,
+            deadline=deadline if self.overall_deadline is not None else None,
         )
-        deadline = time.monotonic() + self.timeout
+        if self.overall_deadline is None:
+            # Preserve the session client's existing response timeout behavior.
+            deadline = time.monotonic() + self.timeout
         for _ in range(256):
             value = self._message(deadline)
             if not isinstance(value, dict):
                 raise TransportError("invalid_rpc_response")
+            self._observe_unsolicited(value)
             if "method" in value or type(value.get("id")) is not int or value["id"] != identifier:
                 self.ignored_messages += 1
                 continue
             if ("result" in value) == ("error" in value):
                 raise TransportError("invalid_rpc_response")
             if "error" in value:
-                raise TransportError("native_read_failed")
+                self._raise_native_error(value)
             return value["result"]
         raise TransportError("message_count_limit")
 
@@ -322,3 +373,74 @@ class PassiveClient:
             "thread/turns/list",
             {"threadId": native_id, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"},
         )
+
+
+class UsageClient(PassiveClient):
+    """Separate passive RPC surface for account usage reads.
+
+    This deliberately does not widen ``PassiveClient``'s session allowlist.
+    Exact parameter checks prevent proactive token refresh, thread-scoped
+    usage reads, and reset-credit/Luna-reserve paths.
+    """
+
+    def __init__(self, connection, *, timeout=5.0, max_message_bytes=2 * 1024 * 1024):
+        super().__init__(connection, timeout=timeout, max_message_bytes=max_message_bytes)
+        self.bracket_invalidated = False
+        self.bracket_active = False
+
+    def _request(self, method, params):
+        if method == "initialize":
+            return super()._request(method, params)
+        if not isinstance(method, str):
+            raise TransportError("method_not_passive")
+        if not isinstance(params, dict):
+            raise TransportError("invalid_request")
+        if not self.initialized:
+            raise TransportError("not_initialized")
+        expected = {
+            "account/read": {"refreshToken": False},
+            "account/rateLimits/read": {"excludeResetCreditDetails": True},
+            "account/usage/read": {},
+        }.get(method)
+        if expected is None:
+            raise TransportError("method_not_passive")
+        if params != expected or any(type(value) is not type(expected[key]) for key, value in params.items()):
+            raise TransportError("content_read_rejected")
+        return self._exchange(method, params)
+
+    def _observe_unsolicited(self, value):
+        if not self.bracket_active:
+            return
+        method = value.get("method")
+        if method == "account/updated" and "id" not in value:
+            params = value.get("params")
+            if isinstance(params, dict) and params.get("reason") == "workspaceRoutingReady":
+                # Codex emits readiness for the same owner when it discovers
+                # workspace routing. The surrounding account reads still bind the metric.
+                return
+        if method == "account/updated" or ("id" in value and isinstance(method, str)):
+            # In particular, never answer account/chatgptAuthTokens/refresh.
+            # Its payload may carry credentials and has no place in this read.
+            self.bracket_invalidated = True
+            raise TransportError("auth_changed")
+
+    def _raise_native_error(self, value):
+        error = value.get("error")
+        if isinstance(error, dict) and type(error.get("code")) is int and error["code"] == -32601:
+            raise TransportError("unsupported_method")
+        raise TransportError("native_read_failed")
+
+    def begin_bracket(self):
+        self.bracket_invalidated = False
+        self.bracket_active = True
+
+    def account_read(self):
+        return self._request("account/read", {"refreshToken": False})
+
+    def rate_limits_read(self):
+        return self._request(
+            "account/rateLimits/read", {"excludeResetCreditDetails": True}
+        )
+
+    def daily_usage_read(self):
+        return self._request("account/usage/read", {})

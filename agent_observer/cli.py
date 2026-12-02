@@ -122,6 +122,10 @@ def _write_output(data):
 
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == "usage":
+        from .usage_cli import main as usage_main
+
+        return usage_main(arguments[1:])
     if arguments and arguments[0] == "service":
         from .service_cli import main as service_main
         return service_main(arguments[1:])
@@ -153,6 +157,7 @@ def main(argv=None):
             "  agent-observer sessions show THREAD --host HOST --home HOME\n"
             "                                                     inspect one exact session\n"
             "  agent-observer dashboard                            persistent view\n"
+            "  agent-observer usage --help                         quota and daily tokens\n"
             "\n"
             "The top-level snapshot, list, show, doctor and watch commands inspect one\n"
             "local Codex runtime or an explicit snapshot input. They do not read the\n"
@@ -167,6 +172,7 @@ def main(argv=None):
     )
     commands.add_parser("sessions", help="read configured cached sessions and source health")
     commands.add_parser("dashboard", help="open the persistent configured cached sessions view")
+    commands.add_parser("usage", help="read Codex quota and provider daily tokens")
     commands.add_parser("service", help="explicit cached service read client (service --help)")
     commands.add_parser("mesh", help="optional Mesh Plus cached state client (mesh --help)")
     commands.add_parser("working-set", help="cached working-set list or bounded watch")

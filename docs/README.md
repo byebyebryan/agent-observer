@@ -16,6 +16,7 @@ and project relationships.
 | --- | --- |
 | [First-source setup](guides/source-setup.md) | Host one private foreground working-set source and use the released CLI/dashboard |
 | [Sessions CLI](guides/sessions-cli.md) | Readable configured overview, listing, exact-session details and source health |
+| [Codex usage](guides/usage.md) | Explicit quota and daily token reads, plus an opt-in local cache |
 | [Standalone dashboard](guides/dashboard.md) | Prerelease setup, watched sources, navigation, recovery and qualification boundary |
 | [Working-set](guides/working-set.md) | Active membership and recent context across configured hosts |
 | [Local cached service](guides/local-service.md) | Host Service 4 explicitly and consume its cache |
